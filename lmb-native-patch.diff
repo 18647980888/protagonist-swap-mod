@@ -1,0 +1,733 @@
+diff --git a/source/build.rs b/source/build.rs
+index b16dde4..24b00d7 100644
+--- a/source/build.rs
++++ b/source/build.rs
+@@ -3,7 +3,11 @@
+ fn main() {
+     let def = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("winmm.def");
+     println!("cargo:rerun-if-changed={}", def.display());
+-    println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
++        println!("cargo:rustc-cdylib-link-arg={}", def.display());
++    } else {
++        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
++    }
+     // PRIVATE build: the built-in vicki-voice's build id for its log (from vicki-voice's own
+     // build.rs). With the rerun-if line above cargo re-runs this only when winmm.def changes, so
+     // the stamp is that of the last build-script run, not of every build.
+diff --git a/source/src/lib.rs b/source/src/lib.rs
+index 8adbe4d..152d664 100644
+--- a/source/src/lib.rs
++++ b/source/src/lib.rs
+@@ -63,7 +63,7 @@ use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, Get
+ 
+ 
+ /// The mod's version. It is written in the log's "loaded" line and in the menu's title.
+-pub(crate) const VERSION: &str = "3.1.1";
++pub(crate) const VERSION: &str = "3.1.1 LMB native 5 (unofficial)";
+ 
+ /// The hosts the built-in voice starts on. The installer (install.ps1) looks for this exact text
+ /// in the DLL's bytes before it installs on a host other than VODKA; it is written into the
+@@ -97,13 +97,30 @@ pub(crate) fn import_host() -> usize {
+     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+     let name: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
+     let hustler = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
++    let lmb = lmb_native();
+     if hustler != 0 {
+         hustler
++    } else if lmb != 0 {
++        lmb
+     } else {
+         unsafe { GetModuleHandleW(std::ptr::null()) as usize }
+     }
+ }
+ 
++/// UNOFFICIAL CHANGE: Larp More Better 0.9's native runtime, larp_runtime.dll (0 where it is not
++/// loaded). The game itself is larp.exe there, and this module reads the keyboard for it.
++pub(crate) fn lmb_native() -> usize {
++    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
++    let name: Vec<u16> = "larp_runtime.dll\0".encode_utf16().collect();
++    unsafe { GetModuleHandleW(name.as_ptr()) as usize }
++}
++
++/// The same, looked up once: for the read hooks, which run on every read.
++pub(crate) fn lmb_native_cached() -> usize {
++    static BASE: OnceLock<usize> = OnceLock::new();
++    *BASE.get_or_init(lmb_native)
++}
++
+ /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.
+ const GAME_MACHINE: u16 = 0x8664;
+ const GAME_TIMESTAMP: u32 = 0x6AF7_83D4;
+@@ -111,6 +128,11 @@ const GAME_SIZE_OF_IMAGE: u32 = 0x0B06_D000;
+ /// The same game as Hustler's builder makes it into a PC program (hustler.exe): its own code, two
+ /// sections added at the end, so the image is a little larger.
+ const HUSTLER_SIZE_OF_IMAGE: u32 = 0x0B07_3000;
++/// UNOFFICIAL CHANGE (2026-12-26): the same game as Larp More Better 0.9's larp-convert makes it
++/// into a native larp.exe: its own code at its own places, sections added at the end (0x0B54_5000
++/// seen). A range, as another conversion may add a little more or less; the code at every hook's
++/// place is still checked before anything is written.
++pub(crate) const LMB_NATIVE_SIZES: std::ops::RangeInclusive<u32> = 0x0B06_E000..=0x0C00_0000;
+ 
+ /// This DLL's own path, and how it came in.
+ pub(crate) static SELF_PATH: OnceLock<PathBuf> = OnceLock::new();
+@@ -505,7 +527,7 @@ unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
+     let size = u32_at(pe + 24 + 56);
+     u16_at(pe + 4) == GAME_MACHINE
+         && u32_at(pe + 8) == GAME_TIMESTAMP
+-        && (size == GAME_SIZE_OF_IMAGE || size == HUSTLER_SIZE_OF_IMAGE)
++        && (size == GAME_SIZE_OF_IMAGE || size == HUSTLER_SIZE_OF_IMAGE || LMB_NATIVE_SIZES.contains(&size))
+ }
+ 
+ #[cfg(test)]
+diff --git a/source/src/settings.rs b/source/src/settings.rs
+index a0e946d..77a0537 100644
+--- a/source/src/settings.rs
++++ b/source/src/settings.rs
+@@ -417,7 +417,14 @@ static SWAP_FAILED: AtomicBool = AtomicBool::new(false);
+ /// The voice's gate: the swap's hooks in, vicki_voice on, the mod on (`mod_off` is [`restore`])
+ /// and Lucia playing as Vicki. Off, every read passes through untouched.
+ pub fn voice_gate(swap_active: bool, voice_on: bool, mod_off: bool, lucia: &str) -> bool {
+-    swap_active && voice_on && !mod_off && lucia == "vicki"
++    swap_active && voice_on && !mod_off && voice_fits(lucia)
++}
++
++/// UNOFFICIAL CHANGE: Vicki's voice goes with every character Lucia plays as, but the ones the
++/// roster knows for men and Lucia herself. Those whose name does not tell (b'?') have it too, as
++/// there are women among them; vicki_voice turns it off.
++pub fn voice_fits(lucia: &str) -> bool {
++    lucia != "lucia" && lucia != "jason" && roster(0).iter().any(|c| c.id == lucia && matches!(c.kind, b'f' | b'?'))
+ }
+ 
+ /// Works the gate out from the current settings, hands it to the voice's hooks (one atomic,
+@@ -488,7 +495,7 @@ const HEAD: &str = "\
+ ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
+ ; The menu key in the game (menu_key below, Page Up by default) opens the menu, where all of these are set; its changes are written here.
+ ; mod: on, or off (both leads as the game has them).
+-; vicki_voice: on (the default) or off: Vicki's own voice on Lucia's lines, only while Lucia plays as Vicki; lines already loaded may keep the old voice until a load.
++; vicki_voice: on (the default) or off: Vicki's own voice on Lucia's lines, while Lucia plays as Vicki or any other woman; lines already loaded may keep the old voice until a load.
+ ; lucia: lucia (herself), or a character's id as the menu's picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
+ ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
+ ; jason_wardrobe: off or on, the same for Jason.
+@@ -963,7 +970,8 @@ mod tests {
+         assert!(!voice_gate(true, false, false, "vicki"), "vicki_voice off");
+         assert!(!voice_gate(true, true, true, "vicki"), "mod off");
+         assert!(!voice_gate(true, true, false, "lucia"), "Lucia herself");
+-        assert!(!voice_gate(true, true, false, "mandy"), "another character");
++        assert!(voice_gate(true, true, false, "mandy") && voice_gate(true, true, false, "pricilla_pace"), "another woman");
++        assert!(!voice_gate(true, true, false, "cal") && !voice_gate(true, true, false, "jason"), "a man");
+         assert!(!voice_gate(true, true, false, "Vicki"), "ids are lower case: exact match only");
+         assert!(!voice_gate(true, false, true, "lucia"));
+         // Lucia's roster has Vicki under that id, with the model key the mod dresses her by.
+diff --git a/source/src/ui.rs b/source/src/ui.rs
+index 22de0af..5a1d0b2 100644
+--- a/source/src/ui.rs
++++ b/source/src/ui.rs
+@@ -153,8 +153,8 @@ fn under(lead: usize) -> Vec<Item> {
+         return vec![Item::Moves(lead)];
+     }
+     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
+-    // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
+-    if lead == 0 && settings::character(0).id == "vicki" {
++    // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as another woman.
++    if lead == 0 && settings::voice_fits(settings::character(0).id) {
+         list.push(Item::Voice);
+     }
+     list
+@@ -391,8 +391,8 @@ fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
+         "Lucia's lines in her own voice"
+     } else if mod_off {
+         "Only while the mod is on"
+-    } else if lucia != "vicki" {
+-        "Only while Lucia plays as Vicki"
++    } else if !settings::voice_fits(lucia) {
++        "Only while Lucia plays as another woman"
+     } else {
+         "Vicki's voice on Lucia's lines; lines already heard after a load"
+     }
+@@ -1450,8 +1450,8 @@ mod private_tests {
+ 
+     #[test]
+     fn voice_help_lines() {
+-        assert_eq!(voice_help(true, false, "lucia"), "Only while Lucia plays as Vicki");
+-        assert_eq!(voice_help(true, false, "mandy"), "Only while Lucia plays as Vicki");
++        assert_eq!(voice_help(true, false, "lucia"), "Only while Lucia plays as another woman");
++        assert_eq!(voice_help(true, false, "cal"), "Only while Lucia plays as another woman");
+         assert_eq!(voice_help(true, true, "vicki"), "Only while the mod is on");
+         assert!(voice_help(true, false, "vicki").starts_with("Vicki's voice"));
+         assert_eq!(voice_help(false, false, "vicki"), "Lucia's lines in her own voice");
+diff --git a/source/src/voice/dstorage.rs b/source/src/voice/dstorage.rs
+new file mode 100644
+index 0000000..c90ac46
+--- /dev/null
++++ b/source/src/voice/dstorage.rs
+@@ -0,0 +1,340 @@
++//! UNOFFICIAL CHANGE (2026-12-26): Vicki's voice for reads that go through DirectStorage.
++//!
++//! Larp More Better 0.9's native runtime hands the game's own file-to-memory requests to
++//! Microsoft's DirectStorage, which reads without NtReadFile or ReadFile in any module this mod
++//! hooks. Here IDStorageQueue::EnqueueRequest is hooked instead (the vtable is one per class): a
++//! request for story000.rpf that touches a voice line is pointed at the same bytes of the pack,
++//! which lie uncompressed in this very DLL's file. Nothing is written to any file or buffer.
++//! A request that holds more than the line is cut in pieces (only plain requests to memory can
++//! be); anything else is passed on untouched and counted as missed.
++
++use std::ffi::c_void;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
++use std::sync::OnceLock;
++
++use windows_sys::core::GUID;
++use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
++use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
++use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
++
++use crate::voice::{ctx, gate_on, logring, splice, win, STATE};
++
++/// The file the pack was read from, and where the pack's blob starts in it.
++pub static PACK_FILE: OnceLock<(PathBuf, u64)> = OnceLock::new();
++
++const IID_FACTORY: GUID = GUID::from_u128(0x6924ea0c_c3cd_4826_b10a_f64f4ed927c1);
++const IID_FILE: GUID = GUID::from_u128(0x5de95e7b_955a_4868_a73c_243b29f4b8da);
++/// IDStorageQueue, 1, 2 and 3: the class has a vtable for each, and the runtime uses the third.
++const IID_QUEUES: [GUID; 4] = [
++    GUID::from_u128(0xcfdbd83f_9e06_4fda_8ea5_69042137f49b),
++    GUID::from_u128(0xdd2f482c_5eff_41e8_9c9e_d2374b278128),
++    GUID::from_u128(0xb1c9d643_3a49_44a2_b46f_653649470d18),
++    GUID::from_u128(0xdeb54c52_eca8_46b3_82a7_031b72262653),
++];
++
++type Obj = *mut *const usize;
++type Enqueue = unsafe extern "system" fn(Obj, *mut u8);
++
++/// Per hooked vtable: its address and its own EnqueueRequest.
++static REAL: [(AtomicUsize, AtomicUsize); 4] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 4];
++static NOT_STORY: AtomicU64 = AtomicU64::new(0);
++static PACK_OBJ: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++
++static CALLS: AtomicU64 = AtomicU64::new(0);
++static FILE_CALLS: AtomicU64 = AtomicU64::new(0);
++static NEAR: AtomicU64 = AtomicU64::new(0);
++static SWAPPED: AtomicU64 = AtomicU64::new(0);
++static CUT: AtomicU64 = AtomicU64::new(0);
++static GATED: AtomicU64 = AtomicU64::new(0);
++static MISSED: AtomicU64 = AtomicU64::new(0);
++static LOGGED: AtomicU32 = AtomicU32::new(0);
++/// Requests per source file (by size): the diagnosis of what goes this way.
++static SIZES: [(AtomicU64, AtomicU64, AtomicU64); 24] = [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 24];
++/// The last files asked about, so that most requests cost no query: (file object, size).
++static KNOWN: [(AtomicUsize, AtomicU64); 64] = [const { (AtomicUsize::new(0), AtomicU64::new(0)) }; 64];
++
++/// DSTORAGE_REQUEST, by offset (dstorage.h; the hook never needs the whole size).
++const R_COMPRESSION: usize = 0;
++const R_TYPES: usize = 8; // bit 0: source (0 file), bits 1..8: destination (0 memory)
++const R_FILE: usize = 16;
++const R_OFFSET: usize = 24;
++const R_SIZE: usize = 32;
++const R_DST: usize = 40;
++const R_DST_SIZE: usize = 48;
++const R_UNCOMPRESSED: usize = 80;
++
++unsafe fn method(o: Obj, i: usize) -> usize {
++    *(*o).add(i)
++}
++
++/// IDStorageFile::GetFileInformation: the file's size, 0 if it does not say.
++unsafe fn file_size(file: Obj) -> u64 {
++    file_info(file).0
++}
++
++/// The size and the file's 64-bit index (on NTFS the low half of its FILE_ID_INFO).
++unsafe fn file_info(file: Obj) -> (u64, u64) {
++    let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
++    let f: unsafe extern "system" fn(Obj, *mut BY_HANDLE_FILE_INFORMATION) -> i32 = std::mem::transmute(method(file, 4));
++    if f(file, &mut i) < 0 {
++        (0, 0)
++    } else {
++        ((i.nFileSizeHigh as u64) << 32 | i.nFileSizeLow as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64)
++    }
++}
++
++fn tally(size: u64, bytes: u64) {
++    for (k, n, b) in &SIZES {
++        let now = k.load(Relaxed);
++        if now == size || (now == 0 && k.compare_exchange(0, size, SeqCst, SeqCst).map_or_else(|v| v == size, |_| true)) {
++            n.fetch_add(1, Relaxed);
++            b.fetch_add(bytes, Relaxed);
++            return;
++        }
++    }
++}
++
++unsafe fn known_size(file: Obj) -> u64 {
++    let slot = &KNOWN[(file as usize >> 4) % KNOWN.len()];
++    if slot.0.load(Acquire) == file as usize {
++        return slot.1.load(Relaxed);
++    }
++    let s = file_size(file);
++    slot.0.store(0, Release);
++    slot.1.store(s, Relaxed);
++    slot.0.store(file as usize, Release);
++    s
++}
++
++unsafe extern "system" fn enqueue(this: Obj, r: *mut u8) {
++    let table = *this as usize;
++    // Every hooked vtable is in REAL before its slot is changed; the first is the fallback for a
++    // table that is not (same class, same function behind it).
++    let real = REAL.iter().find(|x| x.0.load(Acquire) == table).unwrap_or(&REAL[0]).1.load(Acquire);
++    let real: Enqueue = std::mem::transmute(real);
++    CALLS.fetch_add(1, Relaxed);
++    if r.is_null() || !handled(this, r, real) {
++        real(this, r);
++    }
++}
++
++/// Whether the request was sent on here (in its place, the redirected ones).
++unsafe fn handled(this: Obj, r: *mut u8, real: Enqueue) -> bool {
++    let types = r.add(R_TYPES).cast::<u64>().read_unaligned();
++    let file = r.add(R_FILE).cast::<Obj>().read_unaligned();
++    if types & 1 != 0 || file.is_null() {
++        return false;
++    }
++    let off = r.add(R_OFFSET).cast::<u64>().read_unaligned();
++    let len = r.add(R_SIZE).cast::<u32>().read_unaligned();
++    FILE_CALLS.fetch_add(1, Relaxed);
++    tally(known_size(file).max(1), len as u64);
++    let (Some(ctx), Some((_, blob_at))) = (ctx(), PACK_FILE.get()) else { return false };
++    let Some(pack) = ctx.pack.as_ref() else { return false };
++    if STATE.load(Acquire) != splice::ARMED {
++        return false;
++    }
++    let end = off.saturating_add(len as u64);
++    let Some(first) = splice::first_overlap(&pack.ranges, pack.last_end, off, len as u64) else { return false };
++    // Asked anew, as a file object may have been freed and its address used again.
++    let (size, index) = file_info(file);
++    if size != pack.header.archive_size {
++        return false;
++    }
++    let want = ctx.story_id.map(|i| u64::from_le_bytes(i.id[..8].try_into().unwrap()));
++    if want != Some(index) {
++        if NOT_STORY.fetch_add(1, Relaxed) < 3 {
++            logring::text(format!("DSTORAGE a file of story000's size is another file: index 0x{index:x}, story000 {want:x?}"));
++        }
++        return false;
++    }
++    NEAR.fetch_add(1, Relaxed);
++    if !gate_on() {
++        GATED.fetch_add(1, Relaxed);
++        return false;
++    }
++    let ours = PACK_OBJ.load(Acquire);
++    let compression = *r.add(R_COMPRESSION);
++    let to_memory = (types >> 1) & 0x7f == 0;
++    let dst = r.add(R_DST).cast::<usize>().read_unaligned();
++    let dst_len = r.add(R_DST_SIZE).cast::<u32>().read_unaligned();
++    let unc = r.add(R_UNCOMPRESSED).cast::<u32>().read_unaligned();
++    let a = pack.ranges[first];
++    let whole = off >= a.abs && end <= a.end();
++    let note = |what: &str| {
++        if LOGGED.fetch_add(1, Relaxed) < 60 {
++            logring::text(format!("DSTORAGE {what} off 0x{off:x} len {len} range {first} [0x{:x},0x{:x}) compression {compression} memory {to_memory} dst_len {dst_len} uncompressed {unc}", a.abs, a.end()));
++        }
++    };
++    let put = |f: *mut c_void, o: u64, n: u32| {
++        r.add(R_FILE).cast::<*mut c_void>().write_unaligned(f);
++        r.add(R_OFFSET).cast::<u64>().write_unaligned(o);
++        r.add(R_SIZE).cast::<u32>().write_unaligned(n);
++    };
++    if ours.is_null() {
++        MISSED.fetch_add(1, Relaxed);
++        return false;
++    }
++    if whole {
++        // The same bytes, whatever is done with them afterwards.
++        put(ours, blob_at + a.data_off16 as u64 * 16 + (off - a.abs), len);
++        real(this, r);
++        put(file.cast(), off, len);
++        SWAPPED.fetch_add(1, Relaxed);
++        note("SWAPPED");
++        return true;
++    }
++    if compression != 0 || !to_memory || dst_len != len || (unc != 0 && unc != len) {
++        MISSED.fetch_add(1, Relaxed);
++        note("MISSED (cannot be cut)");
++        return false;
++    }
++    let piece = |f: *mut c_void, o: u64, at: u64, n: u64| {
++        put(f, o, n as u32);
++        r.add(R_DST).cast::<usize>().write_unaligned(dst + (at - off) as usize);
++        r.add(R_DST_SIZE).cast::<u32>().write_unaligned(n as u32);
++        if unc != 0 {
++            r.add(R_UNCOMPRESSED).cast::<u32>().write_unaligned(n as u32);
++        }
++        real(this, r);
++    };
++    let (mut at, mut i) = (off, first);
++    while i < pack.ranges.len() && pack.ranges[i].abs < end {
++        let g = pack.ranges[i];
++        let (lo, hi) = (g.abs.max(at), g.end().min(end));
++        if lo > at {
++            piece(file.cast(), at, at, lo - at);
++        }
++        if hi > lo {
++            piece(ours, blob_at + g.data_off16 as u64 * 16 + (lo - g.abs), lo, hi - lo);
++        }
++        at = hi.max(at);
++        i += 1;
++    }
++    if at < end {
++        piece(file.cast(), at, at, end - at);
++    }
++    put(file.cast(), off, len);
++    r.add(R_DST).cast::<usize>().write_unaligned(dst);
++    r.add(R_DST_SIZE).cast::<u32>().write_unaligned(dst_len);
++    r.add(R_UNCOMPRESSED).cast::<u32>().write_unaligned(unc);
++    CUT.fetch_add(1, Relaxed);
++    note("SWAPPED in pieces");
++    true
++}
++
++fn module(name: &str) -> *mut c_void {
++    let w = win::wide(name);
++    unsafe { GetModuleHandleW(w.as_ptr()) }
++}
++
++unsafe fn install() -> Result<String, String> {
++    let get = GetProcAddress(module("dstorage.dll"), c"DStorageGetFactory".as_ptr().cast()).ok_or("no DStorageGetFactory")?;
++    let get: unsafe extern "system" fn(*const GUID, *mut Obj) -> i32 = std::mem::transmute(get);
++    let mut fac: Obj = std::ptr::null_mut();
++    let hr = get(&IID_FACTORY, &mut fac);
++    if hr < 0 || fac.is_null() {
++        return Err(format!("DStorageGetFactory 0x{hr:08x}"));
++    }
++    let (path, _) = PACK_FILE.get().ok_or("no pack file")?;
++    let w = win::wide(&path.to_string_lossy());
++    let open: unsafe extern "system" fn(Obj, *const u16, *const GUID, *mut Obj) -> i32 = std::mem::transmute(method(fac, 4));
++    let mut ours: Obj = std::ptr::null_mut();
++    let hr = open(fac, w.as_ptr(), &IID_FILE, &mut ours);
++    if hr < 0 || ours.is_null() {
++        return Err(format!("OpenFile {} 0x{hr:08x}", path.display()));
++    }
++    let disk = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
++    if file_size(ours) != disk || disk == 0 {
++        return Err(format!("the pack's file says {} bytes, the disk {disk}", file_size(ours)));
++    }
++    // A queue of our own, only for its class's vtable: DSTORAGE_QUEUE_DESC.
++    #[repr(C)]
++    struct Desc {
++        source: u64,
++        capacity: u16,
++        priority: i8,
++        name: *const u8,
++        device: *mut c_void,
++    }
++    let d = Desc { source: 0, capacity: 128, priority: 0, name: std::ptr::null(), device: std::ptr::null_mut() };
++    let create: unsafe extern "system" fn(Obj, *const Desc, *const GUID, *mut Obj) -> i32 = std::mem::transmute(method(fac, 3));
++    let mut q: Obj = std::ptr::null_mut();
++    let hr = create(fac, &d, &IID_QUEUES[0], &mut q);
++    if hr < 0 || q.is_null() {
++        return Err(format!("CreateQueue 0x{hr:08x}"));
++    }
++    PACK_OBJ.store(ours.cast(), Release);
++    let ask: unsafe extern "system" fn(Obj, *const GUID, *mut Obj) -> i32 = std::mem::transmute(method(q, 0));
++    let mut done: Vec<String> = Vec::new();
++    for (k, iid) in IID_QUEUES.iter().enumerate() {
++        let mut v: Obj = std::ptr::null_mut();
++        if ask(q, iid, &mut v) < 0 || v.is_null() {
++            done.push(format!("v{k} none"));
++            continue;
++        }
++        let table = *v as usize;
++        let slot = (*v).add(3) as *mut usize;
++        let before = *slot;
++        if REAL.iter().any(|x| x.0.load(Relaxed) == table) {
++            done.push(format!("v{k} shared"));
++        } else if win::module_of(before).is_none() {
++            done.push(format!("v{k} skipped (0x{before:x} is in no module)"));
++        } else {
++            let free = REAL.iter().find(|x| x.0.load(Relaxed) == 0).ok_or("no room")?;
++            free.1.store(before, Release);
++            free.0.store(table, Release);
++            let mut old = 0;
++            if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
++                done.push(format!("v{k} VirtualProtect failed"));
++            } else {
++                (*(slot as *const AtomicUsize)).store(enqueue as *const () as usize, SeqCst);
++                VirtualProtect(slot.cast(), 8, old, &mut old);
++                done.push(format!("v{k} {}", win::describe(before)));
++            }
++        }
++        let release: unsafe extern "system" fn(Obj) -> u32 = std::mem::transmute(method(v, 2));
++        release(v);
++    }
++    let release: unsafe extern "system" fn(Obj) -> u32 = std::mem::transmute(method(q, 2));
++    release(q);
++    Ok(format!("EnqueueRequest hooked: {}; voice from {}", done.join(", "), path.display()))
++}
++
++/// Waits for the runtime to have started DirectStorage (its settings must come before the first
++/// use of it), then hooks it. Only on LMB's native runtime.
++pub fn start() {
++    if crate::lmb_native_cached() == 0 {
++        return;
++    }
++    std::thread::spawn(|| {
++        for _ in 0..1200 {
++            if !module("dstorage.dll").is_null() && !module("dstoragecore.dll").is_null() {
++                std::thread::sleep(std::time::Duration::from_secs(1));
++                match unsafe { install() } {
++                    Ok(s) => logring::text(format!("HOOK DSTORAGE {s}")),
++                    Err(e) => logring::text(format!("HOOK DSTORAGE FAILED {e}")),
++                }
++                return;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(500));
++        }
++        logring::text("HOOK DSTORAGE not placed: DirectStorage was never loaded");
++    });
++}
++
++pub fn lines(t: u64) -> Vec<String> {
++    if crate::lmb_native_cached() == 0 {
++        return Vec::new();
++    }
++    let l = |a: &AtomicU64| a.load(Relaxed);
++    let mut out = vec![format!(
++        "DSTORAGE t={t}s requests={} from files={} on voice lines={} swapped={} in pieces={} gate off={} missed={}",
++        l(&CALLS), l(&FILE_CALLS), l(&NEAR), l(&SWAPPED), l(&CUT), l(&GATED), l(&MISSED)
++    )];
++    for (k, n, b) in SIZES.iter().filter(|x| l(&x.0) != 0) {
++        out.push(format!("DSTORAGE t={t}s file of {} bytes: requests={} bytes={}", l(k), l(n), l(b)));
++    }
++    out
++}
+diff --git a/source/src/voice/hooks.rs b/source/src/voice/hooks.rs
+index b4658cd..afed976 100644
+--- a/source/src/voice/hooks.rs
++++ b/source/src/voice/hooks.rs
+@@ -179,6 +179,61 @@ fn miss(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, o: u64, n: u64, range: O
+     }
+ }
+ 
++/// UNOFFICIAL CHANGE: which other files the hooks see being read, for the log (LMB native only):
++/// a small fixed table, no allocation. Written in the summaries as FILES lines.
++struct SeenFile {
++    key: AtomicU64,
++    reads: AtomicU64,
++    bytes: AtomicU64,
++    len: AtomicUsize,
++    path: PathBuf16,
++}
++static SEEN: [SeenFile; 64] = [const {
++    SeenFile { key: AtomicU64::new(0), reads: AtomicU64::new(0), bytes: AtomicU64::new(0), len: AtomicUsize::new(0), path: PathBuf16(UnsafeCell::new([0; 1024])) }
++}; 64];
++/// Reads that were waited for / failed / came back empty in H2 (LMB native).
++static WAITED: AtomicU64 = AtomicU64::new(0);
++static FAILED: AtomicU64 = AtomicU64::new(0);
++
++fn note_file(h: HANDLE, n: u64) {
++    if crate::lmb_native_cached() == 0 {
++        return;
++    }
++    let Ok(id) = win::file_id(h) else { return };
++    let mut key = id.vol ^ 0x9E37_79B9_7F4A_7C15;
++    for c in id.id.chunks(8) {
++        key = (key ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01B3);
++    }
++    let key = key.max(1);
++    for s in &SEEN {
++        let k = s.key.load(Acquire);
++        if k == key || (k == 0 && s.key.compare_exchange(0, key, SeqCst, SeqCst).map_or_else(|now| now == key, |_| {
++            // SAFETY: only the thread that claimed the slot writes its path; readers wait for len.
++            let buf = unsafe { &mut *s.path.0.get() };
++            s.len.store(win::final_path(h, buf), Release);
++            true
++        })) {
++            s.reads.fetch_add(1, Relaxed);
++            s.bytes.fetch_add(n, Relaxed);
++            return;
++        }
++    }
++}
++
++pub fn file_lines(t: u64) -> Vec<String> {
++    if crate::lmb_native_cached() == 0 {
++        return Vec::new();
++    }
++    let mut out = vec![format!("NATIVE t={t}s H2 reads waited for={} failed or empty={}", WAITED.load(Relaxed), FAILED.load(Relaxed))];
++    for s in SEEN.iter().filter(|s| s.key.load(Acquire) != 0) {
++        let len = s.len.load(Acquire).min(1024);
++        // SAFETY: written once, before len was stored.
++        let path = String::from_utf16_lossy(unsafe { &(&*s.path.0.get())[..len] });
++        out.push(format!("FILES t={t}s reads={} bytes={} {path}", s.reads.load(Relaxed), s.bytes.load(Relaxed)));
++    }
++    out
++}
++
+ /// Read statistics per archive, and the one-time FIRST line.
+ fn account(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, a: Arch, o: u64, n: u64) {
+     match a {
+@@ -189,6 +244,7 @@ fn account(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, a: Arch, o: u64, n: u
+         }
+         Arch::Other => {
+             st.other_reads.fetch_add(1, Relaxed);
++            note_file(h, n);
+             return;
+         }
+     }
+@@ -434,7 +490,15 @@ unsafe extern "system" fn h2(fh: HANDLE, ev: HANDLE, apc: *mut u8, apc_ctx: *mut
+     let explicit = if byte_off.is_null() || *byte_off < 0 { None } else { Some(*byte_off as u64) };
+     // A file-pointer read: the position before it (checked again after it, on a hit).
+     let pre = if (ctx.is_some() || cut.is_some()) && explicit.is_none() { file_pos(fh) } else { None };
+-    let st = real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
++    let mut st = real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
++    // UNOFFICIAL CHANGE: larp_runtime.dll's only callers of NtReadFile are Rust std's blocking
++    // reads: no event, no APC, and on STATUS_PENDING they wait on the handle at once and take the
++    // status from the IOSB. The same is done here, one step earlier, so that the bytes are there.
++    if st == STATUS_PENDING && ctx.is_some() && ev.is_null() && apc.is_null() && !iosb.is_null() && crate::lmb_native_cached() != 0 {
++        windows_sys::Win32::System::Threading::WaitForSingleObject(fh, u32::MAX);
++        st = std::ptr::read_volatile(std::ptr::addr_of!((*iosb).status)) as i32;
++        WAITED.fetch_add(1, Relaxed);
++    }
+     if let Some(ctx) = ctx {
+         let le = GetLastError();
+         h2_after(ctx, fh, iosb, buf, len, explicit, pre, st);
+@@ -498,7 +562,8 @@ unsafe fn h2_after(ctx: &Ctx, fh: HANDLE, iosb: *mut Iosb, buf: *mut u8, len: u3
+         miss(ctx, 2, s, fh, o, len as u64, Some(i), rg.abs.max(o), rg.end().min(o + len as u64), Miss::Pending { status: st as u32 });
+         return;
+     }
+-    if st < 0 {
++    if st < 0 || (*iosb).information == 0 {
++        FAILED.fetch_add(1, Relaxed);
+         return;
+     }
+     let n = ((*iosb).information as u64).min(len as u64);
+@@ -523,7 +588,9 @@ unsafe fn h2_after(ctx: &Ctx, fh: HANDLE, iosb: *mut Iosb, buf: *mut u8, len: u3
+             return;
+         }
+     };
+-    finish(ctx, 2, s, fh, buf, len as u64, o, n, id, true, explicit.is_none());
++    // UNOFFICIAL CHANGE: in LMB's native runtime every such read is a blocking one (see h2), so
++    // the buffer is still this thread's own, however the handle was opened.
++    finish(ctx, 2, s, fh, buf, len as u64, o, n, id, crate::lmb_native_cached() == 0, explicit.is_none());
+ }
+ 
+ // ---- H1: the game's ReadFile ---------------------------------------------------------------
+@@ -708,7 +775,10 @@ unsafe extern "system" fn h6(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait
+ /// false where there is no Hustler, so the caller goes on as on the other hosts.
+ pub fn install_hustler_reads() -> bool {
+     let w: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
+-    let base = unsafe { GetModuleHandleW(w.as_ptr()) } as usize;
++    install_runtime_reads(unsafe { GetModuleHandleW(w.as_ptr()) } as usize)
++}
++
++fn install_runtime_reads(base: usize) -> bool {
+     if base == 0 {
+         return false;
+     }
+@@ -717,17 +787,17 @@ pub fn install_hustler_reads() -> bool {
+         ("GetOverlappedResult", h6 as *const () as usize, &REAL_H6),
+     ] {
+         let Some(slot) = win::import_slot(base, "kernel32.dll", name) else {
+-            logring::text(format!("HOOK Hustler {name} FAIL import slot not found in hustler_game.dll"));
++            logring::text(format!("HOOK runtime {name} FAIL import slot not found in the runtime"));
+             continue;
+         };
+         let Some(before) = read_slot(slot) else {
+-            logring::text(format!("HOOK Hustler {name} FAIL slot 0x{slot:x} unreadable"));
++            logring::text(format!("HOOK runtime {name} FAIL slot 0x{slot:x} unreadable"));
+             continue;
+         };
+         real.store(before, SeqCst);
+         let ok = unsafe { swap_slot(slot, before, ours) };
+         logring::text(format!(
+-            "HOOK Hustler {name} slot 0x{slot:x} (hustler_game+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} {}",
++            "HOOK runtime {name} slot 0x{slot:x} (runtime+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} {}",
+             slot - base,
+             self_ref(before),
+             if ok { "ok" } else { "FAILED" }
+@@ -900,7 +970,10 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at:
+         logring::text("HOOK H1/H4 FAIL: the host exe's image size unreadable");
+         return;
+     };
+-    let in_vodka = |v: usize| v >= vlo && v < vhi;
++    // UNOFFICIAL CHANGE: in LMB's native build the game is the exe and its ReadFile import is
++    // Windows' own (or the runtime's, if it re-points it): any function of a loaded module.
++    let native = crate::lmb_native() != 0;
++    let in_vodka = |v: usize| (v >= vlo && v < vhi) || (native && v > 0x1_0000 && win::module_of(v).is_some());
+     let mut list: Vec<Watched> = Vec::new();
+     for (enabled, name, hook, rva, ours, real, first) in [
+         (cfg.hook_h1, "H1 ReadFile", 0usize, H1_SLOT_RVA, h1 as *const () as usize, &REAL_H1, &REAL_H1_FIRST),
+diff --git a/source/src/voice/mod.rs b/source/src/voice/mod.rs
+index a573d40..c3b9b7d 100644
+--- a/source/src/voice/mod.rs
++++ b/source/src/voice/mod.rs
+@@ -14,6 +14,7 @@
+ 
+ mod crc;
+ mod cutmap;
++mod dstorage;
+ mod guard;
+ mod hooks;
+ mod ini;
+@@ -427,6 +428,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
+             hooks::install_h2();
+             // Hustler: its own reads of the game's files (overlapped ReadFile, then the wait).
+             hooks::install_hustler_reads();
++            // LMB native: the reads that go through DirectStorage.
++            dstorage::start();
+         } else {
+             logring::text("HOOK H2 off by ini");
+         }
+@@ -450,6 +453,9 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
+             for l in stats::summary_lines(t) {
+                 logring::text(l);
+             }
++            for l in hooks::file_lines(t).into_iter().chain(dstorage::lines(t)) {
++                logring::text(l);
++            }
+             if cfg.cut_window.is_some() {
+                 for l in stats::cut_lines(t) {
+                     logring::text(l);
+@@ -473,6 +479,17 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
+     let inside = !path.exists() && SELF_PATH.get().is_some();
+     if inside {
+         path = SELF_PATH.get().unwrap().clone();
++        // UNOFFICIAL CHANGE: this build carries no pack of its own; it is read from the official
++        // one-file DLL lying beside it, switched off (the launcher adds .disabled to its name).
++        if win::embedded_pack(&path).is_err() {
++            for n in ["protagonist-swap.dll.disabled", "protagonist-swap.dll.off", "protagonist-swap.dll.bak", "protagonist-swap.dll"] {
++                let p = beside_dll(n);
++                if p != path && p.is_file() && win::embedded_pack(&p).is_ok() {
++                    path = p;
++                    break;
++                }
++            }
++        }
+     }
+     let loaded = if inside { win::embedded_pack(&path) } else { win::load_pack(&path, cfg.pack_ram) };
+     let data = match loaded {
+@@ -489,6 +506,12 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
+             return None;
+         }
+     };
++    // For DirectStorage: the pack's file, and where its recordings start in it. In the one-file
++    // build the pack ends 16 bytes (its offset and a mark) before the end of the file.
++    if let Ok(m) = std::fs::metadata(&path) {
++        let start = if inside { m.len().saturating_sub(16 + data.len() as u64) } else { 0 };
++        let _ = dstorage::PACK_FILE.set((path.clone(), start + p.header.blob_off));
++    }
+     if !cfg.pack_ram || inside {
+         win::prefault(data);
+     }
+@@ -953,7 +976,8 @@ fn is_game_header(base: usize) -> bool {
+     let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
+     let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
+     // Hustler's hustler.exe is the same game with two sections added (0x0B07_3000).
+-    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && matches!(u32_at(pe + 24 + 56), GAME_SIZE_OF_IMAGE | 0x0B07_3000)
++    u16_at(pe + 4) == GAME_MACHINE && u32_at(pe + 8) == GAME_TIMESTAMP && (matches!(u32_at(pe + 24 + 56), GAME_SIZE_OF_IMAGE | 0x0B07_3000)
++            || crate::LMB_NATIVE_SIZES.contains(&u32_at(pe + 24 + 56)))
+ }
+ 
+ fn is_mapped_image(base: usize) -> bool {
