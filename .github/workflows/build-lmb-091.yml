@@ -1,0 +1,40 @@
+name: Build Protagonist Swap for LMB 0.9.1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-lmb-091.yml'
+      - 'lmb-native-patch.diff'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Apply LMB 0.9.x native patch
+        shell: bash
+        run: |
+          git apply --stat lmb-native-patch.diff
+          git apply --3way lmb-native-patch.diff || git apply lmb-native-patch.diff
+
+      - name: Build release DLL (MSVC x64)
+        working-directory: source
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          cargo build --release
+          New-Item -ItemType Directory -Path ..\dist -Force | Out-Null
+          Copy-Item target\release\protagonist_swap.dll ..\dist\protagonist-swap.dll -Force
+          Get-Item ..\dist\protagonist-swap.dll | Select-Object Name, Length
+          Get-FileHash ..\dist\protagonist-swap.dll -Algorithm SHA256
+
+      - name: Upload protagonist-swap.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: protagonist-swap-lmb-091
+          path: dist/protagonist-swap.dll
+          if-no-files-found: error
